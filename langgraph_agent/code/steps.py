@@ -15,20 +15,12 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the langgraph_agent folder
-#the team's agent folder: agent/ next to this folder in the repo, push_to_main/agent/ on my machine
-TEAM_AGENT = os.path.join(ROOT, "..", "agent")
-if not os.path.exists(TEAM_AGENT):
-    TEAM_AGENT = os.path.join(ROOT, "..", "push_to_main", "agent")
-SHARED = os.path.join(TEAM_AGENT, "shared")
-sys.path.insert(0, TEAM_AGENT)
+import paths
 import sec_tools  # the team's SEC helper: company_filings(cik) and download(cik, adsh, folder)
 
 INPUTS = ["total_assets", "current_assets", "current_liabilities", "total_liabilities",
           "revenue", "net_income", "operating_income", "operating_cash_flow"]
 
-# from Pramukh's prompt: how often each score band was really followed by a bankruptcy
-BANDS = [(0.7, "above 0.7", 18.0), (0.5, "0.5-0.7", 4.0), (0.2, "0.2-0.5", 2.0), (0.0, "below 0.2", 0.3)]
 
 # 8-K items worth reading, and the ones to skip when they are the only items (from the prompt)
 KEEP_8K_ITEMS = {"1.01", "1.02", "1.03", "2.01", "2.03", "2.04", "2.06", "3.01", "4.01", "4.02", "5.02"}
@@ -42,20 +34,25 @@ KEYWORDS = ["substantial doubt", "going concern", "liquidity and capital resourc
 
 
 # ---------- setup_case ----------
+def model_scores():
+    # inputs/model_scores.csv: every 10-K and 10-Q with the 8 numbers, and the model's probability for the scored ones
+    # (the rest are still used for the company's history and its peers)
+    return pd.read_csv(paths.MODEL_SCORES)
+
+
 def load_case(adsh):
-    fin = pd.read_csv(os.path.join(SHARED, "financials.csv"))
-    scores = pd.read_csv(os.path.join(SHARED, "risk_scores.csv"))
+    fin = model_scores()
     row = fin[fin.adsh == adsh].iloc[0]
-    score = float(scores.loc[scores.adsh == adsh, "probability"].iloc[0])
-    band, base_rate = next((name, rate) for low, name, rate in BANDS if score >= low)
+    score = float(row.probability)  # the calibrated probability of a bankruptcy within 365 days
+    band = "high" if score > 0.10 else "medium" if score >= 0.01 else "low"
     return {"adsh": adsh, "cik": int(row.cik), "name": row["name"], "form": row.form, "fp": row.fp,
             "period_end": str(int(row.ddate)), "filed": str(int(row.filed)), "sic": int(row.sic),
-            "score": round(score, 3), "band": band, "base_rate_pct": base_rate}
+            "score": round(score, 5), "band": band, "base_rate_pct": round(100 * score, 2)}
 
 
 # ---------- compute_numbers ----------
 def compute_numbers(case):
-    fin = pd.read_csv(os.path.join(SHARED, "financials.csv"))
+    fin = model_scores()
     # only what was filed on or before the report (the file also has later reports)
     fin = fin[fin.filed <= int(case["filed"])].copy()
     fin["period"] = pd.to_datetime(fin.ddate.astype(str))
@@ -262,7 +259,7 @@ def company_facts(cik):
     # every number the company reported to the SEC, with the filing (accn) it came from; fetched once per company
     if cik not in FACTS:
         url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
-        FACTS[cik] = requests.get(url, headers=sec_tools.HEADERS, timeout=60).json()["facts"].get("us-gaap", {})
+        FACTS[cik] = sec_tools.get_json(url, f"companyfacts_{cik}")["facts"].get("us-gaap", {})
     return FACTS[cik]
 
 
@@ -326,11 +323,11 @@ def download(cik, adsh, folder):
     except Exception:
         # the report may be missing from the company's recent-filings list: find its main document on the index page
         index = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{adsh.replace('-', '')}/{adsh}-index.htm"
-        page = BeautifulSoup(requests.get(index, headers=sec_tools.HEADERS, timeout=60).text, "html.parser")
+        page = BeautifulSoup(requests.get(index, headers=sec_tools.headers(), timeout=60).text, "html.parser")
         link = next(a["href"] for a in page.find_all("a", href=True) if a["href"].endswith(".htm") and "/Archives/" in a["href"])
         document = link.split("/")[-1].replace("ix?doc=", "")
         url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{adsh.replace('-', '')}/{document}"
-        open(os.path.join(folder, f"{adsh}_{document}"), "wb").write(requests.get(url, headers=sec_tools.HEADERS, timeout=60).content)
+        open(os.path.join(folder, f"{adsh}_{document}"), "wb").write(requests.get(url, headers=sec_tools.headers(), timeout=60).content)
     for name in os.listdir(folder):
         if name.startswith(adsh + "_") and not name.endswith(".txt"):
             return os.path.join(folder, name)
@@ -479,7 +476,7 @@ def check_report(report, all_text, known, filed, urls, limit_words=1200):
 # "give a clickable link for a verifiable source ... for all reasons": every item in these parts of the report must
 # link to its source, and a link to SEC must be one of the filings that were read. Dates to watch are only checked for
 # wrong links, since a future event (the next 10-Q) may have no filing yet
-LINKED_PARTS = ["main reasons", "evidence against", "how it developed"]
+LINKED_PARTS = ["main reasons", "evidence against", "how it developed", "evidence for real risk", "counter-evidence"]
 CHECKED_PARTS = LINKED_PARTS + ["dates to watch"]
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 REF_LINK = re.compile(r"\]\[([^\]]+)\]")  # [10-Q][q3], with "[q3]: https://..." on a line of its own

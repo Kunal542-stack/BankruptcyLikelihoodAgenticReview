@@ -2,8 +2,9 @@
 # Usage: python code/pending.py
 import os
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the langgraph_agent folder
-CALLS = os.path.join(ROOT, "outputs", "llm_calls")
+import paths
+
+CALLS = paths.LLM_CALLS
 prompts = [f for f in os.listdir(CALLS) if f.endswith(".prompt.md")]
 waiting = {}
 for p in prompts:

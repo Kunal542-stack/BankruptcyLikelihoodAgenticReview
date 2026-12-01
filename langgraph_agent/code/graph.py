@@ -6,17 +6,18 @@
 # The LLM decides wherever the prompt leaves the agent a choice: what to read next, what to chart, what to write.
 import json
 import os
+import re
 import shutil
 from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
 
+import paths
 import prompts
 import steps
 from llm import ask_llm, ask_llm_for_json, ask_many_for_json
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the langgraph_agent folder
-CASES = os.path.join(ROOT, "outputs", "cases")
+CASES = paths.CASES  # outputs/runs/<RUN>/cases
 MAX_READ_ROUNDS = 3   # extra reading rounds the LLM may ask for
 MAX_CHART_STEPS = 8   # chart decisions (new, fix, drop) before the report is written anyway
 MAX_WRITES = 3        # write_report runs at most this often
@@ -31,6 +32,8 @@ class State(TypedDict, total=False):
     other_filings: list  # the filings the rule left out (the LLM may ask for some)
     texts: dict          # adsh -> {"label", "passages"}; the full text of each filing is saved to disk
     findings: list       # what each filing says, with quotes
+    findings_before_merge: list  # the findings before merge_findings (when it runs)
+    merge_dropped: list  # what merge_findings dropped, and why
     read_rounds: int     # how many times decide_more ran
     more: dict           # the LLM's last decision: done, or what to search and which filings to add
     new_text: str        # the passages search_more found for read_more
@@ -45,9 +48,14 @@ class State(TypedDict, total=False):
     attempts: int        # how many times write_report ran
 
 
+def filings_folder(state):
+    # the downloaded filings are shared by every run (outputs/filings/<adsh>/), so a new run doesn't download them again
+    return os.path.join(paths.FILINGS, state["adsh"])
+
+
 def filing_lines(state, f):
     # the filing as text lines: downloaded and converted once, then read from disk
-    path = steps.download(state["case"]["cik"], f["adsh"], os.path.join(state["folder"], "filings"))
+    path = steps.download(state["case"]["cik"], f["adsh"], filings_folder(state))
     txt = path.rsplit(".", 1)[0] + ".txt"
     if not os.path.exists(txt):
         # the full text is kept on disk for searching and for the quote check; only passages go to the model
@@ -74,7 +82,7 @@ def choose_filings(state):
 
 def with_url(state, f):
     # the filing's SEC link, which the report must give for every reason it cites
-    path = steps.download(state["case"]["cik"], f["adsh"], os.path.join(state["folder"], "filings"))
+    path = steps.download(state["case"]["cik"], f["adsh"], filings_folder(state))
     return {**f, "url": steps.filing_url(state["case"]["cik"], path)}
 
 
@@ -201,6 +209,21 @@ def kept(log):
     return [(f"charts/{c['file']}", c["caption"]) for c in log if c["status"] == "ok"]
 
 
+# ---------- merging the findings (on with MERGE_FINDINGS=on) ----------
+def merge_findings(state):
+    # the LLM keeps one finding per fact and drops the ones that don't bear on the risk; it only picks numbers,
+    # so every kept finding (its quote and filing) is exactly what the reading step wrote
+    if os.environ.get("MERGE_FINDINGS") != "on" or not state["findings"]:
+        return {}
+    answer = ask_llm_for_json(prompts.merge_findings_prompt(state["case"], state["findings"]), prompts.SYSTEM,
+                              name=f"{state['adsh']}_merge")
+    keep = sorted({int(n) for n in answer.get("keep", []) if 1 <= int(n) <= len(state["findings"])})
+    if not keep:
+        return {}
+    return {"findings": [state["findings"][n - 1] for n in keep], "findings_before_merge": state["findings"],
+            "merge_dropped": answer.get("dropped", [])}
+
+
 # ---------- the report: LLM writes, code checks ----------
 def write_report(state):
     prompt = prompts.write_report_prompt(state["case"], state["numbers"], state["assessment"], state.get("charts", []),
@@ -208,12 +231,19 @@ def write_report(state):
     report = ask_llm(prompt, prompts.SYSTEM, name=f"{state['adsh']}_write{state['attempts'] + 1}").strip()
     if report.startswith("```"):
         report = report.strip("`").removeprefix("markdown").strip()
+    if os.environ.get("PLAIN_EDIT") in ("on", "v2"):
+        # a second pass that only puts the remaining terms into plain words and makes each caption say what to see
+        edited = ask_llm(prompts.plain_words_prompt(report), prompts.SYSTEM, name=f"{state['adsh']}_plain{state['attempts'] + 1}").strip()
+        if edited.startswith("```"):
+            edited = edited.strip("`").removeprefix("markdown").strip()
+        if edited.count("## ") >= report.count("## ") and all(p in edited for p in re.findall(r"\]\(([^)]+)\)", report)):
+            report = edited  # kept only if every heading, link and chart path is still there
     open(os.path.join(state["folder"], "report.md"), "w").write(report)
     return {"report": report, "attempts": state["attempts"] + 1}
 
 
 def check_report(state):
-    folder = os.path.join(state["folder"], "filings")
+    folder = filings_folder(state)
     all_text = " ".join(open(os.path.join(folder, n)).read() for n in os.listdir(folder) if n.endswith(".txt"))
     known = json.dumps([state["numbers"], state["findings"]], default=str)
     urls = {f["url"] for f in state["filings"] if f.get("url")}
@@ -231,7 +261,7 @@ def build_graph():
     g = StateGraph(State)
     for name, fn in [("setup_case", setup_case), ("compute_numbers", compute_numbers), ("choose_filings", choose_filings),
                      ("get_passages", get_passages), ("read_filings", read_filings), ("decide_more", decide_more),
-                     ("search_more", search_more), ("read_more", read_more), ("assess", assess),
+                     ("search_more", search_more), ("read_more", read_more), ("merge_findings", merge_findings), ("assess", assess),
                      ("plan_chart", plan_chart), ("draw_chart", draw_chart),
                      ("write_report", write_report), ("check_report", check_report)]:
         g.add_node(name, fn)
@@ -242,7 +272,8 @@ def build_graph():
     g.add_edge("get_passages", "read_filings")
     g.add_edge("read_filings", "decide_more")
     # loop 1: the LLM keeps reading until more reading would not change its view
-    g.add_conditional_edges("decide_more", after_decide, {"read more": "search_more", "enough": "assess"})
+    g.add_conditional_edges("decide_more", after_decide, {"read more": "search_more", "enough": "merge_findings"})
+    g.add_edge("merge_findings", "assess")
     g.add_edge("search_more", "read_more")
     g.add_edge("read_more", "decide_more")
     g.add_edge("assess", "plan_chart")

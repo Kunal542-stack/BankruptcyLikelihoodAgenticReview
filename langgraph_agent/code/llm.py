@@ -14,11 +14,13 @@ import hashlib
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 
-MODEL = "claude-opus-5-5"
+MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")  # every LLM step of the agent
 BACKEND = os.environ.get("LLM_BACKEND", "sdk")
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the langgraph_agent folder
-CALLS = os.path.join(ROOT, "outputs", "llm_calls")
+import paths
+
+CALLS = paths.LLM_CALLS  # shared by every run
 JSON_ONLY = "\n\nAnswer with JSON only, no other text."
 
 
@@ -51,9 +53,25 @@ def ask_sdk(prompt, system, images=()):
     return asyncio.run(run())
 
 
+def ask_codex(prompt, system, images=()):
+    # LLM_BACKEND=codex: one plain call through the Codex Python SDK (e.g. LLM_MODEL=gpt-6.1-sol), used as a second,
+    # independent judge. Our system line replaces Codex's own instructions; read-only, nothing saved, and a clean Codex
+    # home (outputs/codex_home: only a link to the Codex login, no plugins or tools from the user's config)
+    from openai_codex import ApprovalMode, Codex, CodexConfig, LocalImageInput, Sandbox, TextInput
+    home = os.path.join(os.path.dirname(CALLS), "codex_home")
+    folder = os.path.join(home, "work")
+    os.makedirs(folder, exist_ok=True)
+    with Codex(CodexConfig(cwd=folder, env={**os.environ, "CODEX_HOME": home})) as codex:
+        thread = codex.thread_start(model=MODEL, base_instructions=system, sandbox=Sandbox.read_only,
+                                    approval_mode=ApprovalMode.deny_all, ephemeral=True, cwd=folder)
+        result = thread.run([TextInput(prompt)] + [LocalImageInput(os.path.abspath(p)) for p in images],
+                            effort=os.environ.get("CODEX_EFFORT", "medium"))
+    return result.final_response or ""
+
+
 def file_names(prompt, system, name, images=()):
-    # the file name holds a hash of everything sent, so a changed prompt or image is asked again
-    sent = (system + prompt).encode() + b"".join(open(path, "rb").read() for path in images)
+    # the file name holds a hash of everything sent (and the model), so a changed prompt, image or model is asked again
+    sent = (MODEL + system + prompt).encode() + b"".join(open(path, "rb").read() for path in images)
     key = hashlib.sha1(sent).hexdigest()[:10]
     base = os.path.join(CALLS, f"{name}_{key}")
     return base + ".prompt.md", base + ".answer.md"
@@ -63,30 +81,41 @@ def ask_many(prompts, system, name, images=()):
     # asks several prompts (images go with every prompt); answers already saved are reused.
     # In "files" mode all missing prompts are saved first, then the run stops once.
     os.makedirs(CALLS, exist_ok=True)
-    answers, missing = [], 0
+    files, todo = [], []
     for i, p in enumerate(prompts):
         prompt_file, answer_file = file_names(p, system, f"{name}_{i + 1}", images)
-        if os.path.exists(answer_file):
-            answers.append(open(answer_file).read())
-            continue
-        shown = "".join(f"\nIMAGE (look at it with the Read tool): {path}" for path in images)
-        open(prompt_file, "w").write(f"SYSTEM: {system}\n{shown}\n\n{p}")
-        if BACKEND == "sdk":
-            answer = ask_sdk(p, system, images)
-            open(answer_file, "w").write(answer)
-            answers.append(answer)
-        else:
-            missing += 1
-    if missing:
-        raise NeedAnswers(f"{missing} answers needed for {name} (see {CALLS})")
-    return answers
+        files.append(answer_file)
+        if not os.path.exists(answer_file):
+            shown = "".join(f"\nIMAGE (look at it with the Read tool): {path}" for path in images)
+            open(prompt_file, "w").write(f"SYSTEM: {system}\n{shown}\n\n{p}")
+            todo.append((p, answer_file))
+    if todo and BACKEND not in ("sdk", "codex"):
+        raise NeedAnswers(f"{len(todo)} answers needed for {name} (see {CALLS})")
+
+    def ask(job):
+        # the answer is saved only once it has arrived and isn't empty, so a failed call is asked again next run
+        p, answer_file = job
+        answer = ask_codex(p, system, images) if BACKEND == "codex" else ask_sdk(p, system, images)
+        if not answer.strip():
+            raise RuntimeError(f"empty answer from Claude for {os.path.basename(answer_file)}")
+        open(answer_file, "w").write(answer)
+
+    # the prompts don't depend on each other (one per filing), so up to 4 are asked at the same time
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(ask, todo))
+    return [open(f).read() for f in files]
 
 
 def read_json(answer):
-    match = re.search(r"\{.*\}", answer, re.S)
-    if not match:
+    # the first JSON object in the answer; text after it (a second object, a note) is ignored
+    start = answer.find("{")
+    if start < 0:
         raise ValueError("the answer has no JSON:\n" + answer[:500])
-    return json.loads(match.group(0))
+    try:
+        return json.JSONDecoder().raw_decode(answer[start:])[0]
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", answer, re.S)
+        return json.loads(match.group(0))
 
 
 def ask_llm(prompt, system="You are a careful financial analyst.", name="call", images=()):

@@ -1,87 +1,97 @@
-# LLM as a judge: compares each graph report with the harness report for the same case.
-# The harness report (Pramukh's run of the Claude Agent SDK agent) is the gold standard.
-# Usage: python code/judge.py            (judges every case that has both reports)
-# Writes outputs/judge/<adsh>.json for each case and outputs/JUDGE_SUMMARY.md with the table.
+# LLM as a judge: scores investigator reports with our rubric, through the Codex SDK (GPT 6.1 Sol).
+# These are the exact prompts used to score V1 to V4:
+#   JUDGE    -> Explanation, Confidence, Charts (the judge also sees the chart images)
+#   CLARITY  -> Clarity
+# Each prompt is asked 3 times. Explanation, Confidence and Charts keep the middle score of the 3; Clarity averages
+# the share of terms explained and turns it into a score with the rubric's bands.
+# Usage:  python code/judge.py outputs/runs/<RUN>/cases/<adsh>/report.md [...]   (saves judge.json next to each report)
+import glob
 import json
 import os
+import sys
 
-import pandas as pd
+from openai_codex import ApprovalMode, Codex, CodexConfig, LocalImageInput, Sandbox, TextInput
 
-from llm import NeedAnswers, ask_llm_for_json
+MODEL = "gpt-6.1-sol"
+SYSTEM = "You are a strict, fair evaluator of financial analysis reports."
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the langgraph_agent folder
-GOLD = os.path.join(ROOT, "inputs", "gold_cases")
-GRAPH = os.path.join(ROOT, "outputs", "cases")
-OUT = os.path.join(ROOT, "outputs", "judge")
+JUDGE = """You are scoring a bankruptcy-risk report with the rubric below. The chart images in the report are attached
+in order (chart 1 first). Score only what the report and its charts show. For each category give the level and one
+sentence saying why.
 
-RUBRIC = """You are judging two bankruptcy-risk reports about the same company filing.
-GOLD is the reference report. CANDIDATE is a new report made by a different agent from the same data.
-Judge how well CANDIDATE matches GOLD in its conclusions and content. Do not judge writing style.
+- explanation: 1 points do not connect; 2 sections are stated but do not support one another; 3 they support one
+  another but read like a list; 4 they add up and match the model's inputs, evidence against is only stated; 5 they add
+  up, match the model's inputs, and the evidence against is weighed and answered.
+- confidence: 1 not stated; 2 contradicts the evidence; 3 fits the evidence, no explanation; 4 fits the evidence, short
+  explanation; 5 fits the evidence, explained against the model's probability, with what could not be checked and what
+  would change it.
+- charts: 1 no charts; 2 charts unrelated to the report; 3 readable but adds nothing beyond the text; 4 supports one main
+  point; 5 each chart supports a main point and its caption says what to see. A chart that is unreadable (garbled
+  title, overlapping labels) can't score above 2.
 
-Steps:
-1. Read GOLD and list its key points: its verdict, its own risk level and %, whether it agrees with the model,
-   each main reason, and each piece of evidence against (at most 10 points in total, most important first).
-   Mark each point "critical" if missing it would give a reader the wrong picture of the case, else "supporting".
-2. For each key point, say if CANDIDATE covers it: "covered", "partly" or "missing".
-3. List facts or numbers in CANDIDATE that contradict GOLD (same thing, different value or meaning).
-   Do not count small rounding differences.
-4. List important points in CANDIDATE that GOLD does not have (they may still be right).
-5. Score from 1 to 5:
-   - verdict_agreement: 5 = same verdict and same risk level; 4 = same verdict, risk one step apart;
-     3 = verdict one step apart (e.g. real risk vs unclear); 1 = opposite verdicts
-   - coverage: how much of GOLD's key points CANDIDATE covers (5 = all critical points and most supporting points)
-   - consistency: 5 = no contradictions; lower for each contradiction that matters
-   - overall: how close CANDIDATE is to GOLD as an answer to "why this score, and is it a real risk?"
+Return JSON: {"explanation": n, "explanation_why": "one sentence", "confidence": n, "confidence_why": "one sentence",
+"charts": n, "charts_why": "one sentence", "per_chart": [{"chart": 1, "point": "what it shows", "readable": true,
+"supports": "the report point it supports, or none", "caption_says_what_to_see": true}]}"""
 
-Return JSON:
-{"gold_verdict": "...", "gold_own_risk": "...", "candidate_verdict": "...", "candidate_own_risk": "...",
- "key_points": [{"point": "...", "importance": "critical | supporting", "candidate": "covered | partly | missing"}],
- "contradictions": ["..."], "extra_points_in_candidate": ["..."],
- "scores": {"verdict_agreement": n, "coverage": n, "consistency": n, "overall": n},
- "summary": "two sentences"}"""
+CLARITY = """You are checking whether a bankruptcy-risk report is clear to a reader with no finance background.
 
+1. answer_first: do the first two sentences say whether the company is at risk of bankruptcy and why? true or false
+2. terms: every financial, accounting, legal or model term the report itself uses that such a reader would not know
+   (for example covenant, revolver, going concern, EBITDA, liquidity, annualized, percentile, base rate, impairment,
+   DIP financing, 10-K). Write each term exactly as it appears in the report, once, and say whether the report makes
+   its meaning clear where it first appears (in brackets, by a plain description, or by an example).
+   Not terms, so leave them out:
+   - plain everyday words, including plain phrases written in place of a term (for example "bank credit line",
+     "money it owes", "cash from running the business", "a broken loan promise")
+   - names of the company, its products and its business units
+   - anything inside quotation marks (word-for-word quotes from the filings, which the report must keep as they are)
 
-def judge_case(adsh):
-    gold = open(os.path.join(GOLD, adsh, "report.md")).read()
-    candidate = open(os.path.join(GRAPH, adsh, "report.md")).read()
-    prompt = f"{RUBRIC}\n\n===== GOLD =====\n{gold}\n\n===== CANDIDATE =====\n{candidate}"
-    result = ask_llm_for_json(prompt, "You are a strict, fair evaluator of financial analysis reports.", name=f"{adsh}_judge")
-    points = result.get("key_points", [])
-    critical = [p for p in points if p.get("importance") == "critical"]
-    result["critical_recall"] = round(sum(p["candidate"] == "covered" for p in critical) / max(len(critical), 1), 2)
-    result["all_recall"] = round(sum({"covered": 1, "partly": 0.5}.get(p["candidate"], 0) for p in points) / max(len(points), 1), 2)
-    state = json.load(open(os.path.join(GRAPH, adsh, "state.json")))
-    result["candidate_check_problems"] = len(state.get("problems", []))
-    result["gold_words"], result["candidate_words"] = len(gold.split()), len(candidate.split())
-    return result
+Return JSON: {"answer_first": true, "terms": [{"term": "as written in the report", "explained": true}]}
+
+Answer with JSON only, no other text."""
 
 
-if __name__ == "__main__":
-    os.makedirs(OUT, exist_ok=True)
-    rows = []
-    for adsh in sorted(os.listdir(GRAPH)):
-        if not os.path.exists(os.path.join(GRAPH, adsh, "report.md")) or not os.path.isdir(os.path.join(GOLD, adsh)):
-            continue
-        path = os.path.join(OUT, adsh + ".json")
-        if os.path.exists(path):
-            r = json.load(open(path))
-        else:
-            try:
-                r = judge_case(adsh)
-            except NeedAnswers as e:
-                print(adsh, "WAITING", e)
-                continue
-            json.dump(r, open(path, "w"), indent=1)
-        name = json.load(open(os.path.join(GRAPH, adsh, "state.json")))["case"]["name"]
-        rows.append({"case": name, "gold verdict": f"{r['gold_verdict']} ({r['gold_own_risk']})",
-                     "graph verdict": f"{r['candidate_verdict']} ({r['candidate_own_risk']})",
-                     **r["scores"], "critical recall": r["critical_recall"], "all recall": r["all_recall"],
-                     "contradictions": len(r["contradictions"]), "quote problems": r["candidate_check_problems"]})
-        print(rows[-1], flush=True)
-    table = pd.DataFrame(rows)
-    means = table.select_dtypes("number").mean().round(2)
-    with open(os.path.join(ROOT, "outputs", "JUDGE_SUMMARY.md"), "w") as f:
-        f.write("# Graph agent vs harness agent (gold)\n\n")
-        f.write(table.to_markdown(index=False) + "\n\n**Averages:** " +
-                ", ".join(f"{k} {v}" for k, v in means.items()) + "\n")
-    print(means)
+#a clean Codex folder (only a link to the Codex login), so no plugins or tools from your own Codex setup are loaded
+CODEX_HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "outputs", "codex_home")
+
+
+def ask(prompt, images=()):
+    #one plain call to GPT through the Codex SDK: read-only, no tools, nothing kept after the call
+    folder = os.path.join(CODEX_HOME, "work")
+    os.makedirs(folder, exist_ok=True)
+    with Codex(CodexConfig(cwd=folder, env={**os.environ, "CODEX_HOME": CODEX_HOME})) as codex:
+        thread = codex.thread_start(model=MODEL, base_instructions=SYSTEM, sandbox=Sandbox.read_only,
+                                    approval_mode=ApprovalMode.deny_all, ephemeral=True, cwd=folder)
+        answer = thread.run([TextInput(prompt)] + [LocalImageInput(os.path.abspath(i)) for i in images]).final_response
+    return json.loads(answer[answer.find("{"): answer.rfind("}") + 1])
+
+
+def band(share):
+    #the rubric's bands: under 25% -> 1, 25-49% -> 2, 50-74% -> 3, 75-89% -> 4, 90% or more -> 5
+    return 1 + sum(share >= cut for cut in (0.25, 0.5, 0.75, 0.9))
+
+
+def judge(report_path):
+    report = open(report_path).read()
+    charts = sorted(glob.glob(os.path.join(os.path.dirname(report_path), "charts", "*.png")))
+    scores = {}
+
+    #Explanation, Confidence, Charts: 3 passes, keep the middle score
+    passes = [ask(f"{JUDGE}\n\n===== REPORT =====\n{report}" + ("" if k == 0 else f"\n\n(Scoring pass {k + 1}.)"), charts)
+              for k in range(3)]
+    for category in ["explanation", "confidence", "charts"]:
+        scores[category.capitalize()] = sorted(int(p[category]) for p in passes)[1]
+
+    #Clarity: 3 passes, average share of the report's terms that are explained; 4 or 5 also need the answer first
+    passes = [ask(f"{CLARITY}\n\n===== REPORT =====\n{report}" + ("" if k == 0 else f"\n\n(Checking pass {k + 1}.)"))
+              for k in range(3)]
+    shares = [sum(t["explained"] for t in p["terms"]) / max(len(p["terms"]), 1) for p in passes]
+    answer_first = sum(p["answer_first"] for p in passes) >= 2
+    scores["Clarity"] = min(band(sum(shares) / 3), 5 if answer_first else 3)
+    return scores
+
+
+for path in sys.argv[1:]:
+    scores = judge(path)
+    json.dump(scores, open(os.path.join(os.path.dirname(path), "judge.json"), "w"), indent=1)
+    print(path, scores)

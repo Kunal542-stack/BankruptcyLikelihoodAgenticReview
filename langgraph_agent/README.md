@@ -20,7 +20,6 @@ langgraph_agent/
 | `model_scores.csv` | One row per 10-K and 10-Q (2023 to 2026): the model's probability and the 8 numbers it was given. Reports without a probability are still used for the company's history and its peers. This is the only data file the agent reads. |
 | `prompts/` | Pramukh's final prompt (`.rtf` is the original from Teams) and Kunal's version with a source link for every point (`prompt_with_sources.txt`), which the graph follows. |
 | `gold_standard/<adsh>/` | The 5 hand-made gold cases: `gold_report.md`, `key_facts.json` (the facts the rubric's Completeness and Relevance are scored against), the case and its sources. `case.json` holds the real outcome for evaluation only; the agent never reads this folder. |
-| `harness_reports/<adsh>/` | The 15 Claude Agent SDK ("harness") reports, which `code/judge.py` compares the graph reports with. |
 | `evaluation_cases/` | Kunal and Pramukh's 15 checked reports (Nov 5). |
 | `rubric/` | The investigator report rubric v2 (`.docx`, and `.txt` for the code). |
 
@@ -30,8 +29,6 @@ langgraph_agent/
 |---|---|
 | `runs/<RUN>/cases/<adsh>/` | One run of the graph per case: `report.md`, `charts/`, `filings/` and `state.json` (every step's result). |
 | `runs/<RUN>/judge/`, `runs/<RUN>/JUDGE_SUMMARY.md` | The judge's scores for that run. |
-| `runs/baseline/` | The 15 cases as they were on Nov 11 (the results below). |
-| `runs/v1_fixed_steps/` | The first version, before the reading and chart loops. |
 | `llm_calls/` | Every prompt and answer, shared by all runs. A prompt that didn't change isn't asked again (not in git). |
 
 **code/**
@@ -89,26 +86,3 @@ python code/judge.py outputs/runs/dev/cases/0001078207-23-000108/report.md   # s
 ```bash
 LLM_BACKEND=files RUN=dev python code/run.py <adsh> ...   # run, write the answers, run again
 ```
-
-## Prompt experiments (read_filings and write_report)
-
-Versions of the reading prompt (v1-v4) and the writing prompt (v1-v7) in `code/prompts.py`, picked with `READ_PROMPT` / `WRITE_PROMPT`, each run on 5 reports with Sonnet 5.5, then scored with the rubric. The best agent is read v4 + write v7 (`RUN=best`). Scores: Completeness and Relevance for reading (on the reading step's own findings, against the negative points found in each report's filings), Clarity for writing. Results, with the reason behind every score: [outputs/prompt_experiments/RESULTS.md](outputs/prompt_experiments/RESULTS.md).
-
-```bash
-python code/prompt_experiments.py run <adsh> ...     # control + 6 versions per report, saved in outputs/runs/<version>/
-python code/prompt_experiments.py score <adsh> ...   # answer keys, scores, RESULTS.md
-```
-
-## Results (15 cases, judged against the harness reports)
-
-The full table is in [outputs/runs/baseline/JUDGE_SUMMARY.md](outputs/runs/baseline/JUDGE_SUMMARY.md). Averages, on a 1 to 5 scale: verdict agreement 4.60, coverage 3.93, consistency 3.60, overall 3.93. Critical-point recall is 0.72. Before the cash step, overall was 3.80.
-
-- **Same verdict in 13 of 15 cases.** Surf Air (gold "unclear", graph "real risk") and TeraWulf (gold "false alarm", graph "unclear") are one step apart. With the cash step, TeraWulf now gives gold's own argument (93% of the loss is non-cash) and a low risk of about 3% against gold's 2%. It still says "unclear", because 3% is close to the band's 4% base rate.
-- **Cash and runway are now computed in code.** The first run left the exact cash balance to the model, which guessed it from the text, so `compute_numbers` now takes cash, months of cash and the cash-adjusted loss from the filing's own XBRL numbers (`cash_numbers` in `code/steps.py`). After rerunning the 7 affected cases, critical-point recall rose for Creatd (0.50 to 0.67), Aerwins (0.25 to 0.75) and Loop Media (0.50 to 0.83). The first-run results are kept in `outputs/runs/baseline/judge/before_cash/` and `outputs/runs/baseline/cases/<adsh>/report_before_cash.md`.
-- **Still missing:** Surf Air's $32.3M stock-comp reversal is a fourth-quarter item. The XBRL only gives the full-year net stock compensation (-$6.0M), so the graph still misses it. For iRobot, the graph doesn't net restricted cash or give the underlying loss.
-- **Quote checks work.** 14 of the 15 graph reports pass every check. TeraWulf is still over the word limit (1,280 words) after 3 attempts.
-- **Some change is run-to-run noise.** Canoo's rerun covers fewer of gold's points (coverage 4 to 3), although nothing in its numbers got worse.
-
-Nogin, TeraWulf and Canoo ran through the Claude Agent SDK. The other 12 ran in files mode, answered by Claude in the app. Seven cases were rerun with the cash step: Creatd, Aerwins, Loop Media, iRobot, Surf Air, TeraWulf and Canoo. The other eight still have their first-run reports, since the judge didn't flag cash for them.
-
-The numbers and scores come from `inputs/model_scores.csv` (the team's XGBoost model, split by company and time). The filings come from SEC EDGAR through `code/sec_tools.py`.

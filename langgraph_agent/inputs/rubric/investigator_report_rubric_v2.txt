@@ -1,0 +1,130 @@
+ Investigator Report Rubric v2	
+What is already good
+The original five categories are the right ones, and most of them carry over as they are.
+	•	Right categories. Clarity, evidence, explanation, charts and confidence are the qualities a reader cares about, and they match the report's sections.
+	•	Clarity is aimed at a non-expert. Testing whether someone with no finance background can follow the report is the right bar.
+	•	Evidence names the real failure. Level 3 ("often the wrong link is given") is exactly the most common problem we found: in our check, 33 of 152 linked facts pointed to the wrong filing.
+	•	Explanation asks for connected reasoning. Requiring that the main reasons, timeline and evidence against support one another is what separates a report from a list of facts.
+	•	Confidence is the strongest category. Its level 5 (states the confidence, explains it, says what could not be checked and what would change it) is clear and already matches our prompt.
+	•	Simple 1–5 scale. Easy to score and easy to average across reports.
+Changes to the original categories
+Each category should measure one thing, and each level should be clearly better than the one below it on that same thing.
+Category
+Problem in the original
+Change
+Clarity
+Level 2 ("random facts thrown together") is about structure, not readability, and is not clearly better than level 1
+Measure only how easily a reader with no finance background follows the report; move structure to Explanation
+Evidence
+Level 2 counts citations ("3–5 in total"); the other levels measure the share that is correct
+Use shares of facts cited correctly at every level
+Explanation
+Level 4 mentions charts, which double-counts with Charts
+Remove charts; add "the main reasons match the model's top inputs"
+Charts
+Levels 3 and 4 mix two questions: is the chart readable, and is it useful
+Score usefulness; treat readability (labels, units, legible axes) as a minimum for level 3 and above
+Confidence
+Does not check that the confidence matches the strength of the evidence
+Add that check to levels 3–5
+New criteria to add
+The original rubric can rate a report highly even when its facts are wrong or it misses the most important warning sign. These additions close those gaps.
+New criterion
+Why it matters
+How to score it
+Completeness
+A clear, cited, logical report can still miss the going concern note
+1–5: share of the gold standard's key evidence the report found
+Relevance
+Correctly cited filler still scores high on Evidence
+1–5: share of the report's evidence that is in the gold standard
+Revised rubric (5 is best)
+Seven categories, each scored 1–5. Completeness and Relevance are scored against the manual gold standard; the other five are scored by reading the report.
+Category
+1
+2
+3
+4
+5
+Clarity
+A reader with no finance background cannot follow it
+
+They follow it after one reread; some jargon is unexplained
+
+The answer is in the first two sentences; changes over time, financial health and key drivers are clear in one read
+Evidence
+Under 25% of facts cited correctly
+25–49%
+50–74%, or wrong links are common
+75–89%; a few vague or unsourced statistics
+90% or more cited to the filing that contains them; calculations marked and their inputs linked
+Explanation
+Points do not connect
+Sections are stated but do not support one another
+They support one another but read like a list
+They add up and match the model's top inputs; evidence against is only stated
+They add up, match the model's top inputs, and evidence against is weighed and answered
+Charts
+No charts
+Charts unrelated to the report
+Readable, but adds nothing beyond the text
+Supports one main point
+Each chart supports a main point and its caption says what to see
+Confidence*
+Not stated
+Contradicts the evidence
+Fits the evidence, no explanation
+Fits the evidence, short explanation
+Fits the evidence, explained against the base rate, with what could not be checked and what would change it
+Completeness*
+Under 25% of gold key evidence found
+25–49%
+50–74%
+75–89%
+90% or more
+Relevance
+Under 25% of cited evidence in the gold
+25–49%
+50–74%
+75–89%
+90% or more, no filler
+Final verdict
+Poor
+Fair
+Average
+Good
+Excellent
+Gates checked by code
+A report must pass every gate before it is scored. Our current script already checks all of them; the last column shows results for the 15 reviewed Claude SDK reports.
+Gate
+Fails when
+Current result (15 reports)
+Real quotes
+Any quote is not found word for word in the filings
+171 of 171 found
+Real numbers
+A stated number is in no filing and is not marked as a calculation
+1 error found by review (fixed)
+No hindsight
+Any source is dated after the report's filing
+0 of 342 links
+Filing links
+A link goes to a search or browse page instead of a filing
+1 of 288 lines
+Sections
+A required section is missing
+15 of 15 complete
+Length
+Over 1,200 words
+4 over, by at most 31 words
+A real fact linked to the wrong filing is not a gate failure. It lowers the Evidence score instead.
+
+Using the rubric to improve the prompt
+Tune the prompt on one set of filings and report final scores on a separate set it has never seen. Otherwise the scores show how well the prompt fits these cases, not how good it is.
+	•	Split the filings. A development set (for example 8 filings) for tuning, and a test set (8 others, including about 4 companies that survived) used only once at the end.
+	•	Score the current prompt on the development set: gates, then the 7 categories.
+	•	Pick the lowest category and write one prompt rule aimed at it. For example, low Evidence leads to the rule "link each fact to the filing that contains it, and mark your own calculations".
+	•	Change one rule per version and rescore the same filings, so you know which change helped.
+	•	Allow for randomness. Run each version 2–3 times on 3 filings. If the score moves by 0.5 between runs, a 0.3 gain is not real.
+	•	Stop when the gains between versions are smaller than that run-to-run variation, or when every category averages 4 or more.
+	•	Score the final prompt once on the test set. These are the numbers for the presentation.

@@ -35,15 +35,17 @@ KEYWORDS = ["substantial doubt", "going concern", "liquidity and capital resourc
 
 # ---------- setup_case ----------
 def model_scores():
-    # inputs/model_scores.csv: every 10-K and 10-Q with the 8 numbers, and the model's probability for the scored ones
+    # inputs/model_scores_calibrated.csv: every 10-K and 10-Q with the 8 numbers, and the model's probability for the scored ones
     # (the rest are still used for the company's history and its peers)
     return pd.read_csv(paths.MODEL_SCORES)
 
 
 def load_case(adsh):
+    # the case: company, form, dates and the model's probability for this report
     fin = model_scores()
     row = fin[fin.adsh == adsh].iloc[0]
     score = float(row.probability)  # the calibrated probability of a bankruptcy within 365 days
+    # the same bands the assess prompt uses: high above 10%, medium 1-10%, low below 1%
     band = "high" if score > 0.10 else "medium" if score >= 0.01 else "low"
     return {"adsh": adsh, "cik": int(row.cik), "name": row["name"], "form": row.form, "fp": row.fp,
             "period_end": str(int(row.ddate)), "filed": str(int(row.filed)), "sic": int(row.sic),
@@ -67,6 +69,7 @@ def compute_numbers(case):
                 & ((fin.period - this.period).abs().dt.days <= 92)]
     peers = peers.sort_values("filed").groupby("cik").tail(1)
 
+    # each of the 8 inputs: this report, the year before, its share of assets, and its rank among peers
     rows = []
     for col in INPUTS:
         value = this[col]
@@ -113,14 +116,14 @@ def year_before_from_filing(case):
     end = datetime.strptime(case["period_end"], "%Y%m%d")
     target = end - timedelta(days=365)
     quarters = {"Q1": 1, "Q2": 2, "Q3": 3}.get(case["fp"], 4) if case["form"].startswith("10-Q") else 4
-    out = {}
-
     cutoff = datetime.strptime(case["filed"], "%Y%m%d")
+    out = {}
 
     def find(tag, flow, same_filing=True):
         # same_filing=False: a 10-Q's balance sheet compares with the last year end, not a year before,
         # so that value comes from the earlier filing that reported it (filed before the cutoff)
-        candidates = sorted(facts.get(tag, {}).get("units", {}).get("USD", []), key=lambda f: f.get("filed", ""), reverse=True)
+        candidates = sorted(facts.get(tag, {}).get("units", {}).get("USD", []),
+                            key=lambda f: f.get("filed", ""), reverse=True)
         for f in candidates:
             if abs((datetime.strptime(f["end"], "%Y-%m-%d") - target).days) > 15:
                 continue
@@ -132,9 +135,8 @@ def year_before_from_filing(case):
                 if "start" not in f:
                     return f["val"]
             elif "start" in f:
-                months = round((datetime.strptime(f["end"], "%Y-%m-%d") - datetime.strptime(f["start"], "%Y-%m-%d")).days / 30.4)
-                if round(months / 3) == quarters:
-                    return f["val"] * 4 / quarters  # per year, like the model's data
+                if round(period_months(f) / 3) == quarters:
+                    return f["val"] * 4 / quarters 
         return None
 
     for col, tags in TAGS.items():
@@ -234,6 +236,7 @@ def fact(facts, case, tags, flow, years_back=0, months=None):
 
 
 def period_months(f):
+    # the length of a reported period (start to end), in whole months
     return round((datetime.strptime(f["end"], "%Y-%m-%d") - datetime.strptime(f["start"], "%Y-%m-%d")).days / 30.4)
 
 
@@ -264,10 +267,12 @@ def company_facts(cik):
 
 
 def musd(x):
+    # dollars -> $ millions, rounded to 0.1 (missing stays None)
     return None if x is None or pd.isna(x) else round(float(x) / 1e6, 1)
 
 
 def ratio(a, b):
+    # a / b rounded to 2 decimals, or None if either is missing or b is 0
     return None if pd.isna(a) or pd.isna(b) or b == 0 else round(float(a / b), 2)
 
 
@@ -276,7 +281,7 @@ def choose_filings(case):
     table = sec_tools.company_filings(case["cik"])
     filed = datetime.strptime(case["filed"], "%Y%m%d")
     table["day"] = pd.to_datetime(table.date)
-    table = table[table.day <= filed]
+    table = table[table.day <= filed]  # only filings made on or before the report: no hindsight
 
     chosen = []
     # the report itself (it may be missing from the list, then it is downloaded by its adsh)
@@ -324,10 +329,12 @@ def download(cik, adsh, folder):
         # the report may be missing from the company's recent-filings list: find its main document on the index page
         index = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{adsh.replace('-', '')}/{adsh}-index.htm"
         page = BeautifulSoup(requests.get(index, headers=sec_tools.headers(), timeout=60).text, "html.parser")
-        link = next(a["href"] for a in page.find_all("a", href=True) if a["href"].endswith(".htm") and "/Archives/" in a["href"])
+        link = next(a["href"] for a in page.find_all("a", href=True)
+                    if a["href"].endswith(".htm") and "/Archives/" in a["href"])
         document = link.split("/")[-1].replace("ix?doc=", "")
         url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{adsh.replace('-', '')}/{document}"
-        open(os.path.join(folder, f"{adsh}_{document}"), "wb").write(requests.get(url, headers=sec_tools.headers(), timeout=60).content)
+        content = requests.get(url, headers=sec_tools.headers(), timeout=60).content
+        open(os.path.join(folder, f"{adsh}_{document}"), "wb").write(content)
     for name in os.listdir(folder):
         if name.startswith(adsh + "_") and not name.endswith(".txt"):
             return os.path.join(folder, name)
@@ -383,6 +390,7 @@ def search(lines, terms, limit=20000):
 
 
 def join_lines(lines, keep):
+    # the kept lines in order, with "..." wherever lines were skipped
     text, last = "", -2
     for i in sorted(keep):
         if i != last + 1:
@@ -443,6 +451,7 @@ def draw_chart(code, name, folder):
 
 # ---------- check_report ----------
 def normalize(text):
+    # curly quotes and dashes made plain, spaces collapsed, lower case: so a quote matches the filing word for word
     for a, b in [("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"'), ("–", "-"), ("—", "-"), ("\xa0", " ")]:
         text = text.replace(a, b)
     return re.sub(r"\s+", " ", text).strip().lower()
@@ -453,6 +462,7 @@ def check_report(report, all_text, known, filed, urls, limit_words=1200):
     # urls: the SEC links of the filings that were read
     problems = missing_links(report, urls)
     corpus = normalize(all_text)
+    # every quote of 20+ characters must be in the filings word for word; a quote with "..." is checked piece by piece
     for quote in re.findall(r"[\"“]([^\"”\n]{20,})[\"”]", report):
         pieces = [p.strip(" .,;:") for p in re.split(r"\.\.\.|…", quote) if len(p.strip()) > 12]
         if pieces and not all(normalize(p) in corpus for p in pieces):
@@ -465,6 +475,7 @@ def check_report(report, all_text, known, filed, urls, limit_words=1200):
         problems.append("these dollar amounts can't be traced to the filings or the computed numbers: "
                         + ", ".join(untraced[:8]) + ". Correct them, drop them, or write the calculation "
                         "inline (e.g. \"$2.49M + $2.27M = $4.76M\")")
+    # no filing under "Filings used" may be dated after the report
     cutoff = datetime.strptime(filed, "%Y%m%d")
     used = report.split("Filings used")[-1] if "Filings used" in report else ""
     for d in re.findall(r"\b(20\d\d-\d\d-\d\d)\b", used):
@@ -483,6 +494,7 @@ REF_LINK = re.compile(r"\]\[([^\]]+)\]")  # [10-Q][q3], with "[q3]: https://..."
 
 
 def missing_links(report, urls):
+    # every item in the linked parts must have a source link, and every SEC link must be a filing that was read
     problems = []
     refs = dict(re.findall(r"^\s*\[([^\]]+)\]:\s*(\S+)", report, re.M))
     for part in re.split(r"\n(?=#+ )", report):
@@ -517,8 +529,10 @@ def missing_links(report, urls):
 SCALE = {"thousand": 1e3, "k": 1e3, "million": 1e6, "m": 1e6, "mm": 1e6, "billion": 1e9, "bn": 1e9, "b": 1e9}
 DOLLARS = re.compile(r"(=\s*)?[-−]?\$\s?(\d[\d,]*(?:\.\d+)?)\s?(thousand|million|billion|bn|mm|[kmb])?\b", re.I)
 
-
+# the report may have a number that is not in the filings or the computed numbers, but it must be written as a calculation (e.g. "$2.49M + $2.27M = $4.76M") 
+# so the LLM can check it. The regex above matches the result of a calculation
 def untraced_dollars(report, sources):
+    # every number in the sources, also as if it were in thousands, millions or billions
     known = set()
     for n in re.findall(r"\d[\d,]*(?:\.\d+)?", sources):
         v = float(n.replace(",", ""))

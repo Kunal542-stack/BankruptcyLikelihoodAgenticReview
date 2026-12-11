@@ -16,19 +16,22 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")  # every LLM step of the agent
-BACKEND = os.environ.get("LLM_BACKEND", "sdk")
 import paths
 
-CALLS = paths.LLM_CALLS  # shared by every run
+MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")  
+BACKEND = os.environ.get("LLM_BACKEND", "sdk")           
+CALLS = paths.LLM_CALLS                                   
+DEFAULT_SYSTEM = "You are a careful financial analyst."
 JSON_ONLY = "\n\nAnswer with JSON only, no other text."
 
 
 class NeedAnswers(Exception):
+    # files mode: some prompts were saved and still need their answers
     pass
 
 
 def ask_sdk(prompt, system, images=()):
+    # one call through the Claude Agent SDK with no tools: just the prompt (and images) in, text out
     from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, TextBlock, query
 
     async def user_message():
@@ -56,7 +59,6 @@ def ask_sdk(prompt, system, images=()):
 def ask_codex(prompt, system, images=()):
     # LLM_BACKEND=codex: one plain call through the Codex Python SDK (e.g. LLM_MODEL=gpt-6.1-sol), used as a second,
     # independent judge. Our system line replaces Codex's own instructions; read-only, nothing saved, and a clean Codex
-    # home (outputs/codex_home: only a link to the Codex login, no plugins or tools from the user's config)
     from openai_codex import ApprovalMode, Codex, CodexConfig, LocalImageInput, Sandbox, TextInput
     home = os.path.join(os.path.dirname(CALLS), "codex_home")
     folder = os.path.join(home, "work")
@@ -97,7 +99,7 @@ def ask_many(prompts, system, name, images=()):
         p, answer_file = job
         answer = ask_codex(p, system, images) if BACKEND == "codex" else ask_sdk(p, system, images)
         if not answer.strip():
-            raise RuntimeError(f"empty answer from Claude for {os.path.basename(answer_file)}")
+            raise RuntimeError(f"empty answer from {MODEL} for {os.path.basename(answer_file)}")
         open(answer_file, "w").write(answer)
 
     # the prompts don't depend on each other (one per filing), so up to 4 are asked at the same time
@@ -118,13 +120,16 @@ def read_json(answer):
         return json.loads(match.group(0))
 
 
-def ask_llm(prompt, system="You are a careful financial analyst.", name="call", images=()):
+# What the graph calls. name is the start of the saved file names, e.g. "<adsh>_assess"
+def ask_llm(prompt, system=DEFAULT_SYSTEM, name="call", images=()):
     return ask_many([prompt], system, name, images)[0]
 
 
-def ask_llm_for_json(prompt, system="You are a careful financial analyst.", name="call", images=()):
+# the same, with "JSON only" added to the prompt and the JSON read from the answer
+def ask_llm_for_json(prompt, system=DEFAULT_SYSTEM, name="call", images=()):
     return read_json(ask_llm(prompt + JSON_ONLY, system, name, images))
 
 
-def ask_many_for_json(prompts, system="You are a careful financial analyst.", name="call"):
+# several prompts at once (for example one per filing), each answer read as JSON
+def ask_many_for_json(prompts, system=DEFAULT_SYSTEM, name="call"):
     return [read_json(a) for a in ask_many([p + JSON_ONLY for p in prompts], system, name)]

@@ -18,10 +18,11 @@ VERSIONS = {
            "MERGE_FINDINGS": "on", "PLAIN_EDIT": "on"},
 }
 for setting, value in VERSIONS[os.environ.get("VERSION", "V4")].items():
-    os.environ.setdefault(setting, value)   #a setting given directly still wins
+    os.environ.setdefault(setting, value)  # a setting given directly still wins
 
-from graph import run_case
-from llm import NeedAnswers
+# imported only now, after the version's settings are in place
+from graph import run_case  # noqa: E402
+from llm import NeedAnswers  # noqa: E402
 
 for adsh in sys.argv[1:]:
     start = time.time()

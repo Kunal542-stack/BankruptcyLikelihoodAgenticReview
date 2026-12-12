@@ -58,7 +58,7 @@ The SEC asks for a name and email with every request, so set this first:
 export SEC_USER_AGENT="Your Name your.email@school.edu"
 ```
 
-For the model, run the notebooks in `sota_model/` in order. The SEC zip files (about 7 GB) and the dataframe are not in the repo, so `collect_data.ipynb` downloads the zips and `build_dataframe.ipynb` builds the dataframe. At the end, `final_model_test.ipynb` saves the final model's probabilities in `sota_model/agent/shared/risk_scores_calibrated.csv`.
+For the model, run the notebooks in `sota_model/` in order. The SEC zip files (about 7 GB) and the dataframe are not in the repo, so `collect_data.ipynb` downloads the zips and `build_dataframe.ipynb` builds the dataframe. At the end, `final_model_test.ipynb` saves the final model's probabilities in `langgraph_agent/inputs/model_scores_calibrated.csv`, the file the agent reads.
 
 For the agent, you need `langgraph`, `claude-agent-sdk` and a Claude Code login (the judge also needs `openai-codex` and a Codex login):
 

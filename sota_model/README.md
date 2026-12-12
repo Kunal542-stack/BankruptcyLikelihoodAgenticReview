@@ -2,7 +2,7 @@
 
 Compared to the version from early October, not only do we cover more years, but we have more features from the 10-K and 10-Q filings, the late filing notices (NT 10-K, NT 10-Q), text searches, and more. 
 We have our xgboost model with 130 features built in xgboost_model.ipynb, and from there, we use feature reduction to make our final xgboost model with 78 features. 
-The probabilities are in `agent/shared/risk_scores_calibrated.csv`.
+The probabilities are in `langgraph_agent/inputs/model_scores_calibrated.csv`.
 
 ## Files, in the order they run
 
